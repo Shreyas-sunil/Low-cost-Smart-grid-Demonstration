@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <esp_now.h>
+#include <esp_wifi.h>
 
 // ========================== PIN DEFINITIONS ==========================
 #define SENSOR1 34
@@ -31,6 +32,10 @@ float limit3 = 1865.0;
 // ========================== MASTER MAC =============================
 uint8_t masterMAC[] = {0x84, 0x0D, 0x8E, 0xB0, 0x0F, 0xE7}; // change to yours
 
+// ESP-NOW only works when both boards use one channel. The master sits on its router's
+// channel, so set this to that number (the router's settings page or a Wi-Fi scanner shows it).
+#define ESPNOW_CHANNEL 1
+
 // ========================== RELAY STATES ============================
 bool relay1State = true;
 bool relay2State = true;
@@ -44,12 +49,12 @@ void applyRelayStates() {
 }
 
 // ========================== CALLBACKS ===============================
-void onDataSent(const esp_now_send_info_t *info, esp_now_send_status_t status) {
+void onDataSent(const esp_now_send_info_t *, esp_now_send_status_t status) {
   Serial.print("Delivery Status: ");
   Serial.println(status == ESP_NOW_SEND_SUCCESS ? "Success" : "Fail");
 }
 
-void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
+void onDataRecv(const esp_now_recv_info_t *, const uint8_t *incomingData, int len) {
   char command[50];
   if (len >= (int)sizeof(command)) len = sizeof(command)-1;
   memcpy(command, incomingData, len);
@@ -89,6 +94,7 @@ void setup() {
   applyRelayStates();
 
   WiFi.mode(WIFI_STA);
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
   if (esp_now_init() != ESP_OK) {
     Serial.println("❌ ESP-NOW init failed!");
     while (true) delay(1000);
@@ -99,7 +105,7 @@ void setup() {
 
   esp_now_peer_info_t peerInfo = {};
   memcpy(peerInfo.peer_addr, masterMAC, 6);
-  peerInfo.channel = 1;
+  peerInfo.channel = ESPNOW_CHANNEL;
   peerInfo.encrypt = false;
   esp_now_add_peer(&peerInfo);
 
@@ -115,32 +121,27 @@ void loop() {
   bool swFault1 = (digitalRead(FAULT_SW1) == LOW);  // LG
   bool swFault2 = (digitalRead(FAULT_SW2) == LOW);  // LL or LLG
 
-  bool faultDetected = false;
-
   // --- Normal overcurrent protection ---
   if (current1 > limit1) {
     relay1State = false;
-    faultDetected = true;
     Serial.println("⚠ Bus1 Overcurrent -> Relay1 OFF");
   }
   if (current2 > limit2) {
     relay2State = false;
-    faultDetected = true;
     Serial.println("⚠ Bus2 Overcurrent -> Relay2 OFF");
   }
   if (current3 > limit3) {
     relay3State = false;
-    faultDetected = true;
     Serial.println("⚠ Bus3 Overcurrent -> Relay3 OFF");
   }
 
   // --- Simulated Faults via Switches ---
-  const char *statusLabel = "NORMAL";
+  bool overcurrent = current1 > limit1 || current2 > limit2 || current3 > limit3;
+  const char *statusLabel = overcurrent ? "FAULT_OC" : "NORMAL";
 
   if (swFault1 && !swFault2) {
     // Single-Line-to-Ground (LG)
     relay2State = false;
-    faultDetected = true;
     current2 = 9999.0;
     statusLabel = "FAULT_LG";
     Serial.println("⚠ Simulated FAULT_LG (Line-2→Ground)");
@@ -148,7 +149,6 @@ void loop() {
   else if (!swFault1 && swFault2) {
     // Line-to-Line (LL)
     relay2State = relay3State = false;
-    faultDetected = true;
     current2 = 9999.0;
     current3 = 9999.0;
     statusLabel = "FAULT_LL";
@@ -157,7 +157,6 @@ void loop() {
   else if (swFault1 && swFault2) {
     // Double-Line-to-Ground (LLG)
     relay2State = relay3State = false;
-    faultDetected = true;
     current2 = 9999.0;
     current3 = 9999.0;
     statusLabel = "FAULT_LLG";

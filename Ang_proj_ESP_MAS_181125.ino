@@ -35,6 +35,7 @@ typedef struct struct_message {
 } struct_message;
 
 struct_message incomingData;
+volatile bool newData = false;  // set by the ESP-NOW callback, handled in loop()
 
 // ----------------------
 // LED Indicator
@@ -53,39 +54,61 @@ bool lineState[3] = { true, true, true };
 // ----------------------
 // Wi-Fi / Cloud Config
 // ----------------------
-const char* ssid = "AITTEST"; //Put your shit here man Angel!!!
-const char* pass = "12345678"; //Put your shit here man Angel!!!
+// Real values belong only on your own computer. Never commit them.
+const char* ssid = "YOUR_WIFI_NAME";
+const char* pass = "YOUR_WIFI_PASSWORD";
 
 // ThingSpeak
 const char* tsServer   = "api.thingspeak.com";
-String tsWriteKey = "7FSZA2BTM8CBSLHQ";
+String tsWriteKey = "YOUR_THINGSPEAK_WRITE_KEY";
 
 // =====================================================
 // SMS / WhatsApp ALERT SETTINGS (CallMeBot API)
 // =====================================================
 unsigned long lastSMS = 0;
+bool smsSent = false;
 const unsigned long SMS_INTERVAL_MS = 20000;
 
-String phone = "918310958557";
-String apikey = "123456";
+String phone = "YOUR_PHONE_WITH_COUNTRY_CODE";
+String apikey = "YOUR_CALLMEBOT_KEY";
+
+// Percent-encodes everything except letters, digits and - _ . ~
+String urlEncode(const String& s) {
+  const char* hex = "0123456789ABCDEF";
+  String out;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    uint8_t c = s[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 15];
+    }
+  }
+  return out;
+}
 
 // ----------------------
 // Send WhatsApp/SMS Alert
 // ----------------------
 void sendSMSAlert(String msg) {
-  if (millis() - lastSMS < SMS_INTERVAL_MS) return;
-  lastSMS = millis();
+  if (smsSent && millis() - lastSMS < SMS_INTERVAL_MS) return;
 
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("⚠️ Wi-Fi not connected — cannot send SMS.");
     return;
   }
 
+  smsSent = true;
+  lastSMS = millis();
+
+  // The certificate is not checked: the ESP8266 has no room for a CA store. Use a throwaway key.
   WiFiClientSecure client;
   client.setInsecure();
 
   HTTPClient http;
-  msg.replace(" ", "%20");
+  msg = urlEncode(msg);
 
   String url =
     "https://api.callmebot.com/whatsapp.php?phone=" + phone +
@@ -123,7 +146,8 @@ void handleHandshake(String msg);
 void blinkFast();
 void blinkSlow();
 void sendToThingSpeak();
-void updateLocalStateFromStatus(const char* status);
+void handleSlaveData();
+void trackCommand(const String& cmd);
 String statusToCSV();
 
 // =====================================================
@@ -162,9 +186,17 @@ void setup() {
 // LOOP
 // =====================================================
 void loop() {
-  if (WiFi.status() != WL_CONNECTED) {
+  // begin() restarts the connection attempt, so give each one 15 s to finish
+  static unsigned long lastWiFiTry = 0;
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWiFiTry > 15000) {
+    lastWiFiTry = millis();
     WiFi.begin(ssid, pass);
     Serial.println("↻ Wi-Fi reconnecting...");
+  }
+
+  if (newData) {
+    newData = false;
+    handleSlaveData();
   }
 
   updateLEDStatus();
@@ -207,18 +239,23 @@ void handleHandshake(String msg) {
 // =====================================================
 // ESP-NOW Receive
 // =====================================================
-void onDataRecv(uint8_t *mac, uint8_t *incoming, uint8_t len) {
+void onDataRecv(uint8_t *, uint8_t *incoming, uint8_t len) {
+  // Runs in the Wi-Fi task: copy and return. Sending HTTP from here would reset the board.
+  if (len != sizeof(incomingData)) return;
   memcpy(&incomingData, incoming, sizeof(incomingData));
+  incomingData.status[sizeof(incomingData.status) - 1] = '\0';
+  newData = true;
+}
+
+void handleSlaveData() {
   sendToSTM32(incomingData);
   setLEDConnected(true);
-
-  updateLocalStateFromStatus(incomingData.status);
 
   if (String(incomingData.status).indexOf("FAULT") >= 0)
     sendSMSAlert("[Grid] ⚡ Slave Fault: " + String(incomingData.status));
 }
 
-void onDataSent(uint8_t *mac_addr, uint8_t sendStatus) {
+void onDataSent(uint8_t *, uint8_t sendStatus) {
   setLEDConnected(sendStatus == 0);
 }
 
@@ -236,15 +273,20 @@ void sendToSTM32(struct_message data) {
 // =====================================================
 // Send Command to Slave
 // =====================================================
+// Commands from the STM32 are LOAD_n_ON, LOAD_n_OFF, FAULT_n_OFF and RESET.
+void trackCommand(const String& cmd) {
+  if (cmd == "RESET") {
+    lineState[0] = lineState[1] = lineState[2] = true;
+    return;
+  }
+  int at = cmd.startsWith("LOAD_") ? 5 : cmd.startsWith("FAULT_") ? 6 : -1;
+  if (at < 0) return;
+  int line = cmd.substring(at, at + 1).toInt();
+  if (line >= 1 && line <= 3) lineState[line - 1] = cmd.endsWith("_ON");
+}
+
 void sendCommandToSlave(String cmd) {
-  if (cmd == "OFF_LINE1") lineState[0] = false;
-  else if (cmd == "ON_LINE1") lineState[0] = true;
-  else if (cmd == "OFF_LINE2") lineState[1] = false;
-  else if (cmd == "ON_LINE2") lineState[1] = true;
-  else if (cmd == "OFF_LINE3") lineState[2] = false;
-  else if (cmd == "ON_LINE3") lineState[2] = true;
-  else if (cmd == "OFF_ALL")  lineState[0]=lineState[1]=lineState[2]=false;
-  else if (cmd == "ON_ALL")   lineState[0]=lineState[1]=lineState[2]=true;
+  trackCommand(cmd);
 
   uint8_t buf[50];
   cmd.toCharArray((char*)buf, sizeof(buf));
@@ -320,14 +362,4 @@ String statusToCSV() {
   return String(lineState[0] ? "1" : "0") + "," +
          String(lineState[1] ? "1" : "0") + "," +
          String(lineState[2] ? "1" : "0");
-}
-
-void updateLocalStateFromStatus(const char* status) {
-  int f = 0;
-  for (int i = 0; status[i] != '\0' && f < 3; i++) {
-    if (status[i] == '0' || status[i] == '1') {
-      lineState[f] = (status[i] == '1');
-      f++;
-    }
-  }
 }

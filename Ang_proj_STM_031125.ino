@@ -13,8 +13,18 @@ const int HANDSHAKE_ATTEMPTS = 5;
 const unsigned long HANDSHAKE_TIMEOUT_MS = 2000;
 
 // Fault detection threshold
-const float FAULT_THRESHOLD = 1900.0;  // mA (example)
+// ADC counts. Keep it at or below the slave's limit1..limit3: the slave trips on its own, and a
+// line this board does not count as faulty is never reclosed.
+const float FAULT_THRESHOLD = 1860.0;
 bool faultState[3] = {false, false, false};  // tracks faults
+
+// Auto-reclose. A tripped line reads no current, which looks like a recovery, so closing at once
+// would switch a real fault on and off every two seconds. Wait first, and give up after three tries.
+const unsigned long RECLOSE_DELAY_MS = 10000;
+const unsigned long STABLE_MS = 60000;   // fault-free time that clears the count
+const int MAX_RECLOSES = 3;
+unsigned long lastChange[3] = {0, 0, 0};
+int recloses[3] = {0, 0, 0};
 
 // --------------- INIT ----------------
 void initializeHardware() {
@@ -99,14 +109,23 @@ void handleIncomingLine(const String &line) {
   for (int i = 0; i < 3; i++) {
     if (currents[i] > FAULT_THRESHOLD && !faultState[i]) {
       faultState[i] = true;
+      lastChange[i] = millis();
       sendCommandToESP("FAULT_" + String(i + 1) + "_OFF");
       Serial.printf("⚠️ Line %d fault! Relay OFF\n", i + 1);
     } 
-    else if (currents[i] <= FAULT_THRESHOLD && faultState[i]) {
+    else if (currents[i] <= FAULT_THRESHOLD && faultState[i] &&
+             recloses[i] < MAX_RECLOSES && millis() - lastChange[i] >= RECLOSE_DELAY_MS) {
       faultState[i] = false;
+      lastChange[i] = millis();
+      recloses[i]++;
+      if (recloses[i] == MAX_RECLOSES) Serial.printf("Line %d: last automatic reclose\n", i + 1);
       sendCommandToESP("LOAD_" + String(i + 1) + "_ON");
       Serial.printf("✅ Line %d recovered! Relay ON\n", i + 1);
     }
+  }
+
+  for (int i = 0; i < 3; i++) {
+    if (!faultState[i] && millis() - lastChange[i] >= STABLE_MS) recloses[i] = 0;
   }
 
   bool anyFault = faultState[0] || faultState[1] || faultState[2];
@@ -114,6 +133,14 @@ void handleIncomingLine(const String &line) {
 }
 
 // --------------- MANUAL CONTROL ----------------
+// Restoring a line by hand also clears its lockout.
+void restoreLine(int line) {
+  faultState[line - 1] = false;
+  recloses[line - 1] = 0;
+  lastChange[line - 1] = millis();
+  sendCommandToESP("LOAD_" + String(line) + "_ON");
+}
+
 void handleUserInput() {
   if (Serial.available()) {
     String cmd = Serial.readStringUntil('\n');
@@ -123,14 +150,14 @@ void handleUserInput() {
     if (cmd == "1") sendCommandToESP("FAULT_1_OFF");
     else if (cmd == "2") sendCommandToESP("FAULT_2_OFF");
     else if (cmd == "3") sendCommandToESP("FAULT_3_OFF");
-    else if (cmd == "1R") sendCommandToESP("LOAD_1_ON");
-    else if (cmd == "2R") sendCommandToESP("LOAD_2_ON");
-    else if (cmd == "3R") sendCommandToESP("LOAD_3_ON");
+    else if (cmd == "1R") restoreLine(1);
+    else if (cmd == "2R") restoreLine(2);
+    else if (cmd == "3R") restoreLine(3);
     else if (cmd == "4") {
       for (int i = 1; i <= 3; i++) sendCommandToESP("FAULT_" + String(i) + "_OFF");
     } 
     else if (cmd == "4R") {
-      for (int i = 1; i <= 3; i++) sendCommandToESP("LOAD_" + String(i) + "_ON");
+      for (int i = 1; i <= 3; i++) restoreLine(i);
     } 
     else {
       Serial.println("Unknown command. Use 1,2,3,4 or add 'R' to restore (e.g. 2R).");
@@ -144,17 +171,12 @@ void handleUserInput() {
 void setup() {
   initializeHardware();
   Serial.begin(USB_BAUD);
-  while (!Serial) {}
+  while (!Serial && millis() < 3000) {}  // do not wait for a PC forever
 
   Serial3.begin(UART_BAUD);
   delay(300);
   Serial.println("STM32: Booting and attempting handshake...");
-  if (!handshakeWithESP()) {
-    while (1) {
-      digitalWrite(LED_PIN, millis() % 500 < 250 ? HIGH : LOW);
-      delay(100);
-    }
-  }
+  while (!handshakeWithESP()) {}  // the ESP needs a few seconds to join Wi-Fi, so keep trying
   Serial.println("STM32: Handshake successful — Listening for data...");
 }
 
